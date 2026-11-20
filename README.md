@@ -400,6 +400,26 @@ Este proyecto está licenciado bajo la **licencia MIT** : consulte [LICENSE](./L
 ## ✍️ Autor
 Creado con ❤️ por [@Zuk4r1](https://github.com/Zuk4r1).
 
+## 🔐 Advertencia legal
+
+**⚠️ Surface-Hound** fue creada únicamente con fines educativos, de investigación y para pruebas de seguridad con consentimiento previo.
+
+El uso indebido de esta herramienta puede violar leyes locales o internacionales.
+
+El **autor** no se responsabiliza por daños derivados de su uso incorrecto o malicioso.
+
+Antes de correr esta herramienta contra un target, verifica que esté dentro del **scope autorizado** (programa de Bug Bounty, VDP, pentest contratado, o laboratorio propio) y Respeta los límites de **rate limiting** que imponga la política del programa, El sondeo de subdominios y las consultas a APIs de terceros pueden generar un volumen de tráfico considerable.
+
+## **A tener en cuenta:**
+
+### 🚦 Límites de tráfico
+
+### 🚫 Uso indebido
+
+### 📄 Limitación de responsabilidad
+
+### ✅ Uso autorizado
+
 ## ☕ Apoya mis proyectos
 Si te resultan útiles mis herramientas, considera dar una ⭐ en GitHub o invitarme un café. ¡Gracias!
 
