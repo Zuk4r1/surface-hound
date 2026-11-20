@@ -10,6 +10,10 @@ if [ -z "${1:-}" ]; then
 fi
 
 EXT_ID="$1"
+if ! [[ "$EXT_ID" =~ ^[a-p]{32}$ ]]; then
+  echo "EXTENSION_ID inválido: deben ser 32 letras entre a y p (cópialo de chrome://extensions)."
+  exit 1
+fi
 HOST_DIR="$(cd "$(dirname "$0")" && pwd)"
 HOST_PY="$HOST_DIR/host.py"
 chmod +x "$HOST_PY"

@@ -173,6 +173,98 @@ function isSafeObjectKey(key) {
   return typeof key === "string" && !DANGEROUS_OBJECT_KEYS.has(key);
 }
 
+// ---- v0.38.2: fronteras de confianza ---------------------------------------
+// Todo lo que llega por runtime.onMessage se origina en una página que NO
+// controlamos: el token del canal MAIN->content script vive en un atributo
+// del DOM que cualquier script de la página puede leer, así que no autentica
+// a nadie. La defensa real es (1) atribuir por el remitente que reporta el
+// navegador (sender.url), nunca por campos del mensaje, (2) validar el tipo y
+// el tamaño de cada campo antes de guardarlo y (3) acotar el crecimiento.
+const MAX_ENDPOINTS_PER_DOMAIN = 3000;
+const MAX_SECRETS_PER_DOMAIN = 500;
+const MAX_JWTS_PER_DOMAIN = 200;
+const MAX_PARAMS_PER_DOMAIN = 2000;
+const JWT_SHAPE_RE = /^eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const SECRET_SEVERITIES = new Set(["critical", "high", "medium", "low", "info"]);
+const MULTI_PART_SUFFIXES = new Set(["co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "com.br", "net.br", "org.br", "com.co", "net.co", "org.co", "gov.co", "edu.co", "com.mx", "org.mx", "com.ar", "com.pe", "com.ec", "com.ve", "co.jp", "co.in", "co.nz", "co.za", "com.cn", "com.tr", "com.sg", "com.hk"]);
+
+function hostnameOfUrl(u) {
+  try { return new URL(u).hostname.toLowerCase(); } catch { return ""; }
+}
+function registrableDomain(host) {
+  if (!host || /^[\d.]+$/.test(host) || host.includes(":")) return host; // IPv4/IPv6: tal cual
+  const parts = host.split(".");
+  if (parts.length <= 2) return host;
+  const last2 = parts.slice(-2).join(".");
+  return MULTI_PART_SUFFIXES.has(last2) ? parts.slice(-3).join(".") : last2;
+}
+function sameSiteHosts(a, b) {
+  return !!a && !!b && registrableDomain(a) === registrableDomain(b);
+}
+
+function clampStr(v, n) { return typeof v === "string" ? v.slice(0, n) : null; }
+function clampNum(v, lo, hi) { return Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null; }
+
+// Misma forma que produce scanText() en content.js, pero con tipos, enumeraciones y
+// largos forzados: el panel renderiza varios de estos campos (severity/confidence).
+function sanitizeSecretEntry(s) {
+  if (!s || typeof s !== "object") return null;
+  const name = clampStr(s.name, 120), match = clampStr(s.match, 500), source = clampStr(s.source, 600);
+  if (!name || !match || !source) return null;
+  return {
+    name,
+    severity: SECRET_SEVERITIES.has(s.severity) ? s.severity : "info",
+    confidence: clampNum(s.confidence, 0, 100) ?? 0,
+    byDesignPublic: !!s.byDesignPublic,
+    note: clampStr(s.note, 600),
+    reason: clampStr(s.reason, 600),
+    nextStep: clampStr(s.nextStep, 800),
+    entropy: clampNum(s.entropy, 0, 8) ?? 0,
+    context: clampStr(s.context, 600),
+    match,
+    source,
+  };
+}
+
+function sanitizeTechSignal(f) {
+  if (!f || typeof f !== "object") return null;
+  const name = clampStr(f.name, 80);
+  if (!name || !isSafeObjectKey(name)) return null;
+  return {
+    name,
+    category: clampStr(f.category, 40) || "otros",
+    confidence: clampNum(f.confidence, 0, 100) ?? 50,
+    evidence: clampStr(f.evidence, 200) || "",
+  };
+}
+
+// Valida y normaliza los campos de un netevent que luego se guardan y se pintan.
+// Devuelve null si el evento no es utilizable (URL no http(s), método inválido).
+function validateNetEvent(msg) {
+  if (!msg || typeof msg.url !== "string" || msg.url.length > 2048 || !/^https?:\/\//i.test(msg.url)) return null;
+  const method = typeof msg.method === "string" ? msg.method.toUpperCase() : "GET";
+  if (!/^[A-Z]{3,10}$/.test(method)) return null;
+  return {
+    method,
+    status: Number.isInteger(msg.status) && msg.status >= 100 && msg.status <= 599 ? msg.status : undefined,
+    responseSize: Number.isFinite(msg.responseSize) && msg.responseSize >= 0 ? msg.responseSize : null,
+    contentType: typeof msg.contentType === "string" ? msg.contentType.slice(0, 200) : null,
+  };
+}
+
+// Tope por dominio con descarte por antigüedad (en lotes del 10% para que el
+// costo de ordenar se amortice y no se pague en cada endpoint nuevo).
+function makeRoomForEndpoint(data) {
+  const keys = Object.keys(data.endpoints);
+  if (keys.length < MAX_ENDPOINTS_PER_DOMAIN) return;
+  keys.sort((a, b) => (data.endpoints[a].lastSeen || 0) - (data.endpoints[b].lastSeen || 0));
+  for (const k of keys.slice(0, Math.ceil(MAX_ENDPOINTS_PER_DOMAIN * 0.1))) delete data.endpoints[k];
+}
+function pushCapped(arr, item, max) {
+  if (arr.length >= max) arr.splice(0, arr.length - max + 1); // descarta los más antiguos
+  arr.push(item);
+}
+
 function classifyParams(paramEntries) {
   const results = {};
   for (const [p, value] of paramEntries) {
@@ -375,6 +467,14 @@ function simpleHash(str) {
   return (hash >>> 0).toString(36);
 }
 
+// v0.39: alias de GraphQL (sintaxis `miAlias: campo(...)`) permite empaquetar
+// decenas de llamadas al MISMO campo en una sola request HTTP -- es la
+// técnica real para evadir rate limiting en login/OTP/reset de contraseña
+// por GraphQL ("GraphQL batching attack").
+const GRAPHQL_ALIAS_RE = /\b[A-Za-z_]\w*\s*:\s*[A-Za-z_]\w*\s*\(/g;
+const GRAPHQL_SENSITIVE_FIELD_RE = /login|signin|sign_in|auth|otp|verify|verification|reset|forgot|password|token|register|signup|coupon|redeem|invite/i;
+const GRAPHQL_BATCH_ALIAS_THRESHOLD = 5;
+
 function parseGraphQLOperations(bodyText) {
   if (!looksLikeGraphQLPayload(bodyText)) return [];
   let parsed;
@@ -394,7 +494,15 @@ function parseGraphQLOperations(bodyText) {
     const operationType = match ? match[1].toLowerCase() : "query";
     const operationName = (match && match[2]) || item.operationName || null;
     const hasIntrospectionKeyword = /__schema\b|__type\b/.test(queryText);
-    ops.push({ operationType, operationName, hasIntrospectionKeyword, queryHash: operationName ? null : simpleHash(queryText) });
+    const aliasMatches = queryText.match(GRAPHQL_ALIAS_RE) || [];
+    const sensitiveAliasHit = GRAPHQL_SENSITIVE_FIELD_RE.test(queryText);
+    ops.push({
+      operationType, operationName, hasIntrospectionKeyword,
+      queryHash: operationName ? null : simpleHash(queryText),
+      aliasCount: aliasMatches.length,
+      batchSize: items.length,
+      sensitiveAliasHit,
+    });
   }
   return ops;
 }
@@ -443,6 +551,12 @@ function recordGraphQLOperations(data, url, method, ops) {
     rec.hits++;
     rec.lastSeen = now;
     if (op.hasIntrospectionKeyword) rec.introspectionRequested = true;
+    rec.maxAliasCount = Math.max(rec.maxAliasCount || 0, op.aliasCount || 0);
+    rec.maxBatchSize = Math.max(rec.maxBatchSize || 0, op.batchSize || 0);
+    if ((op.aliasCount >= GRAPHQL_BATCH_ALIAS_THRESHOLD || op.batchSize >= GRAPHQL_BATCH_ALIAS_THRESHOLD) && op.sensitiveAliasHit) {
+      rec.batchAbuseCandidate = true;
+      rec.batchAbuseDetail = `${op.aliasCount} alias y tamaño de batch ${op.batchSize} contra un campo de nombre sensible (login/otp/reset/coupon...). Posible evasión de rate limiting empaquetando múltiples intentos en un solo request HTTP.`;
+    }
   }
 }
 
@@ -626,6 +740,29 @@ function summarizeStack(stack) {
   return match ? match[1] : frame.slice(0, 120);
 }
 
+// v0.39: claves cuyo NOMBRE ya indica que el valor identifica a una persona
+// u organización (no un número de página, SKU o fecha) -- cuando un ID
+// candidato a IDOR coincide con uno de estos, la señal es mucho más fuerte
+// que "es numérico/UUID", porque confirma qué ES el identificador.
+const OWNER_LIKE_KEY_RE = /^(user_?id|owner_?id|account_?id|customer_?id|tenant_?id|org(?:anization)?_?id|member_?id|client_?id|buyer_?id|seller_?id|profile_?id)$/i;
+const STATE_CHANGING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// Métodos HTTP realmente vistos contra ESTE template de ruta (recorriendo
+// data.endpoints y templando su path igual que detectSequentialCandidates).
+// Los candidatos IDOR por path se arman desde urlHistory, que no lleva
+// método, así que hay que recuperarlo cruzando con el registro de endpoints.
+function methodsSeenForTemplate(template, data) {
+  const methods = new Set();
+  for (const key of Object.keys(data.endpoints || {})) {
+    const sp = key.indexOf(" ");
+    if (sp < 1) continue;
+    const method = key.slice(0, sp);
+    const path = key.slice(sp + 1).split("?")[0];
+    if (path.replace(ID_SEGMENT_RE, "/{id}") === template) methods.add(method);
+  }
+  return methods;
+}
+
 function scoreIdorCandidate(candidate, data) {
   const signals = [];
   let score = 0;
@@ -682,8 +819,25 @@ function scoreIdorCandidate(candidate, data) {
     score += 3;
   }
 
+  const ownerNodes = Object.values(data.entityGraph?.nodes || {});
+  const ownedIds = candidate.observedIds.filter((id) => ownerNodes.some((n) => OWNER_LIKE_KEY_RE.test(n.key) && n.value === id));
+  if (ownedIds.length) {
+    signals.push(`${ownedIds.length} de los valores observados se vieron etiquetados como ID de usuario/cuenta/organización en una respuesta JSON`);
+    score += 3;
+  }
+
+  if (kind === "path") {
+    const methods = methodsSeenForTemplate(candidate.template, data);
+    const stateChanging = [...methods].filter((m) => STATE_CHANGING_METHODS.has(m));
+    if (stateChanging.length) {
+      signals.push(`se vio ${stateChanging.join("/")} contra esta ruta -- un IDOR confirmado aquí permite modificar o borrar, no solo leer`);
+      score += 3;
+    }
+    if (methods.size) candidate.methodsSeen = [...methods];
+  }
+
   const level = score >= 9 ? "HIGH" : score >= 5 ? "MED" : "LOW";
-  const confidence = Math.min(95, Math.round((score / 13) * 100)); // nunca 100%: es análisis pasivo, no confirmado
+  const confidence = Math.min(95, Math.round((score / 19) * 100)); // nunca 100%: es análisis pasivo, no confirmado. Máximo teórico ahora 19 (antes 13): +3 por ID etiquetado como dueño, +3 por método que modifica datos.
   return { ...candidate, kind, signals, score, level, confidence };
 }
 
@@ -950,7 +1104,10 @@ const RACE_WINDOW_MS = 300;
 // si se ejecutan dos veces (canjear un cupón dos veces, retirar fondos en
 // paralelo), no si tienen rate limiting. Incluye español e inglés porque
 // el tráfico real de bug bounty mezcla ambos según el target.
-const RACE_SENSITIVE_PATH_RE = /\/(cupon|coupon|cupones|coupons|canjear|redeem|redimir|descuento|discount|aplicar|apply|retirar|retiro|withdraw|withdrawal|transferir|transferencia|transfer|checkout|pago|payment|payout|pedido|order|orders|votar|voto|vote|vot(e|ing)|reclamar|claim|saldo|balance|reembolso|refund|carrito|cart|comprar|purchase|canje|invite|invitacion|invitation|referral|referido)(\/|\?|$)/i;
+// v0.39: lista ampliada con más patrones de abuso por carrera conocidos en
+// bug bounty: cupos limitados (asientos, inventario), puntos/recompensas,
+// códigos de un solo uso (OTP/verificación), y reservas.
+const RACE_SENSITIVE_PATH_RE = /\/(cupon|coupon|cupones|coupons|canjear|redeem|redimir|descuento|discount|aplicar|apply|retirar|retiro|withdraw|withdrawal|transferir|transferencia|transfer|checkout|pago|payment|payout|pedido|order|orders|votar|voto|vote|vot(e|ing)|reclamar|claim|saldo|balance|reembolso|refund|carrito|cart|comprar|purchase|canje|invite|invitacion|invitation|referral|referido|otp|verify|verificar|verification|confirm|confirmar|reserva|reservation|booking|reservar|book|enroll|inscripcion|inscribir|signup|suscri[bp]|subscri[bp]e|unsubscribe|cancelar|cancel|like|unlike|follow|unfollow|upvote|downvote|rating|rate|review|puntos|points|reward|recompensa|loyalty|fidelidad|sorteo|raffle|lottery|rifa|stock|inventory|inventario|seat|asiento|slot|ticket|boleto|entrada|gift[-_]?card|giftcard|voucher|promo[-_]?code|promocode|apply[-_]?promo|redeem[-_]?code)(\/|\?|$)/i;
 
 const RACE_DEDUPE_REJECTION_STATUSES = new Set([400, 403, 409, 423, 425, 429]);
 const RACE_DEDUPE_HINT_RE = /\b(already|duplicate|duplicado|ya\s+(fue|se|está)|idempoten\w*|conflict|too\s+many\s+requests|one[-\s]?time|locked|en\s+proceso|in\s+progress)\b/i;
@@ -1142,7 +1299,61 @@ function b64urlDecode(str) {
 // activamente (¿el backend de verdad acepta alg=none? ¿de verdad no valida
 // la firma?). Por eso el decoder nunca asigna CONFIRMED; como mucho llega a
 // CANDIDATE, con una nota explícita de que falta la validación activa.
+
+// v0.39: lista reducida de secretos HS* triviales/por-defecto reutilizados en
+// frameworks y tutoriales (django SECRET_KEY de scaffolding, "secret"/"changeme",
+// el nombre del propio algoritmo, etc.). El cómputo es 100% local (crypto.subtle,
+// sin red): si alguno firma el token observado, la vulnerabilidad queda
+// CONFIRMADA -- no es una hipótesis -- porque cualquiera puede forjar tokens
+// arbitrarios con ese mismo secreto.
+const WEAK_JWT_SECRETS = [
+  "secret", "Secret123", "secretkey", "your-256-bit-secret", "your_secret_key", "mysecret", "supersecret",
+  "changeme", "change_this_secret", "password", "123456", "qwerty", "admin", "test", "jwtsecret", "jwt_secret",
+  "jwt-secret", "shhhhh", "keyboard cat", "secret_key", "SECRET_KEY", "django-insecure", "this-is-a-secret",
+  "s3cr3t", "secreto", "clave_secreta", "topsecret", "verysecret", "key", "private_key", "signing-key",
+  "a-string-secret-at-least-256-bits-long", "your-secret-key", "your-256-bit-secret-key", "default_secret",
+  "node-secret", "express-secret", "api_secret", "auth_secret", "session_secret", "cookie_secret", "0123456789",
+];
+const HASH_FOR_ALG = { HS256: "SHA-256", HS384: "SHA-384", HS512: "SHA-512" };
+
+// Verificación local de firma HS* contra la lista anterior. No hace ninguna
+// petición de red: HMAC se calcula en el propio service worker.
+async function tryWeakJwtSecret(token) {
+  const parts = token.split(".");
+  if (parts.length < 3 || !parts[2]) return null;
+  let header;
+  try { header = JSON.parse(b64urlDecode(parts[0]) || "null"); } catch { return null; }
+  const hashName = HASH_FOR_ALG[header?.alg];
+  if (!hashName || typeof crypto === "undefined" || !crypto.subtle) return null;
+  const signingInput = parts[0] + "." + parts[1];
+  const sigB64url = parts[2].replace(/-/g, "+").replace(/_/g, "/");
+  const pad = sigB64url.length % 4 ? "=".repeat(4 - (sigB64url.length % 4)) : "";
+  let expected;
+  try { expected = Uint8Array.from(atob(sigB64url + pad), (c) => c.charCodeAt(0)); } catch { return null; }
+  const enc = new TextEncoder();
+  for (const candidate of WEAK_JWT_SECRETS) {
+    try {
+      const key = await crypto.subtle.importKey("raw", enc.encode(candidate), { name: "HMAC", hash: hashName }, false, ["sign"]);
+      const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, enc.encode(signingInput)));
+      if (sig.length === expected.length && sig.every((b, i) => b === expected[i])) return candidate;
+    } catch {}
+  }
+  return null;
+}
+
+// Claims cuyo VALOR, si es modificable (alg=none o secreto débil), da
+// escalamiento de privilegios directo -- se buscan por separado de las
+// "sensitiveKeys" (que son sobre fuga de datos, no sobre qué se podrá forjar).
+const PRIVILEGE_CLAIM_RE = /^(role|roles|is_?admin|admin|is_?staff|permissions?|scope|scopes|privilege|level|plan|tier|groups?|entitlements?)$/i;
+
+// v0.39.1: tope de tamaño antes de decodificar -- JWT_RE no acota la longitud
+// de cada segmento, así que una página hostil podría rellenar una cookie con
+// un valor con forma de JWT pero de tamaño enorme para forzar un JSON.parse
+// costoso. 8 KB es generoso para cualquier JWT real (la mayoría pesa <2 KB).
+const MAX_JWT_TOKEN_LENGTH = 8192;
+
 function decodeJwt(token) {
+  if (typeof token !== "string" || token.length > MAX_JWT_TOKEN_LENGTH) return null;
   const parts = token.split(".");
   if (parts.length < 2) return null;
   const headerRaw = b64urlDecode(parts[0]);
@@ -1189,6 +1400,19 @@ function decodeJwt(token) {
   if (foundSensitive.length) {
     findings.push({ tier: "SUSPICIOUS", msg: `Claims con nombre sensible en el payload (no cifrado, solo codificado): ${foundSensitive.join(", ")}` });
   }
+  const privilegeClaims = Object.entries(payload).filter(([k]) => PRIVILEGE_CLAIM_RE.test(k));
+  if (privilegeClaims.length) {
+    findings.push({ tier: "SUSPICIOUS", msg: `Claims de privilegio visibles: ${privilegeClaims.map(([k, v]) => `${k}=${JSON.stringify(v).slice(0, 60)}`).join(", ")}. Si el token puede forjarse o manipularse (ver alg=none / secreto débil), esto marca exactamente qué valor cambiar para escalar privilegios.` });
+  }
+  if (header.kid !== undefined) {
+    findings.push({ tier: "CANDIDATE", msg: `Header 'kid' presente (${JSON.stringify(header.kid).slice(0, 80)}). Si el servidor usa este valor para localizar la clave de verificación sin sanearlo, es vector de JWT header injection (path traversal, SQLi, o apuntar a una clave que el atacante controle, ej. kid=../../../dev/null). No confirmado: requiere probar manipulando el valor de kid.` });
+  }
+  if (header.jku) {
+    findings.push({ tier: "CANDIDATE", msg: `Header 'jku' presente (${String(header.jku).slice(0, 120)}). Si el servidor descarga la clave pública desde esta URL sin restringir el host, se puede alojar una JWKS propia y forjar tokens válidos. No confirmado: requiere probar con un jku que apunte a infraestructura propia.` });
+  }
+  if (header.x5u) {
+    findings.push({ tier: "CANDIDATE", msg: `Header 'x5u' presente (${String(header.x5u).slice(0, 120)}). Mismo riesgo que jku pero con un certificado X.509: si el servidor no restringe el host, se puede servir un certificado propio. No confirmado.` });
+  }
 
   // CANDIDATE: patrones con hipótesis de explotación concreta, pero sin confirmar
   if (header.alg && /^none$/i.test(header.alg)) {
@@ -1203,10 +1427,74 @@ function decodeJwt(token) {
   return { token, header, payload, findings, maxTier, confirmedVulnerability: false };
 }
 
+// Ejecuta la fuerza bruta local y, si hay match, SOBREESCRIBE el tier a
+// CONFIRMED -- a diferencia de todo lo demás en este archivo, esto no es una
+// hipótesis: es una firma HMAC válida, verificable por cualquiera sin
+// depender del servidor. Se llama por separado (es async) desde donde se
+// guarda el JWT, para no bloquear decodeJwt (que es síncrono y se usa también
+// solo para mostrar el token sin analizarlo a fondo).
+async function enrichJwtWithWeakSecretCheck(decoded) {
+  if (!decoded || !/^HS/i.test(decoded.header?.alg || "")) return decoded;
+  const found = await tryWeakJwtSecret(decoded.token);
+  if (!found) return decoded;
+  decoded.findings.push({ tier: "CONFIRMED", msg: `Secreto HMAC débil CONFIRMADO: "${found}". El token puede firmarse con cualquier payload usando este secreto -- fórjalo con jwt_tool/jwt.io y cambia los claims de privilegio detectados arriba.` });
+  decoded.maxTier = "CONFIRMED";
+  decoded.confirmedVulnerability = true;
+  decoded.weakSecret = found;
+  return decoded;
+}
+
 function findJwtsInText(text) {
   if (!text) return [];
   const matches = text.match(JWT_RE) || [];
   return [...new Set(matches)].map(decodeJwt).filter(Boolean);
+}
+
+// Corre la fuerza bruta local (HS* contra WEAK_JWT_SECRETS) sobre tokens RECIÉN
+// vistos por primera vez -- nunca sobre uno ya guardado, para no repetir el
+// cómputo (barato pero no gratis: ~40 HMACs) en cada request que reutiliza el
+// mismo token de sesión.
+// v0.39.1: el mismo token de sesión se reenvía en CADA request autenticado
+// (Cookie/Authorization van en todas las peticiones), así que sin esta caché
+// la fuerza bruta (~40 HMACs) se repetía en cada una -- cómputo continuo e
+// innecesario mientras la pestaña sigue abierta. Caché en memoria (no persiste
+// ni se comparte entre dominios: la clave es el token completo), acotada y
+// con expiración corta, porque el propósito es solo evitar repetir el cálculo
+// en la misma sesión, no recordar el resultado para siempre.
+const JWT_BRUTEFORCE_CACHE = new Map(); // token -> { checkedAt, weakSecret: string|null }
+const JWT_BRUTEFORCE_CACHE_MAX = 500;
+const JWT_BRUTEFORCE_CACHE_TTL_MS = 10 * 60 * 1000;
+
+function pruneJwtBruteforceCache() {
+  const now = Date.now();
+  for (const [token, entry] of JWT_BRUTEFORCE_CACHE) {
+    if (now - entry.checkedAt > JWT_BRUTEFORCE_CACHE_TTL_MS) JWT_BRUTEFORCE_CACHE.delete(token);
+  }
+  while (JWT_BRUTEFORCE_CACHE.size >= JWT_BRUTEFORCE_CACHE_MAX) {
+    JWT_BRUTEFORCE_CACHE.delete(JWT_BRUTEFORCE_CACHE.keys().next().value); // el más antiguo (Map conserva orden de inserción)
+  }
+}
+
+async function enrichNewJwts(decodedList) {
+  for (const d of decodedList) {
+    const cached = JWT_BRUTEFORCE_CACHE.get(d.token);
+    if (cached) {
+      // Ya se evaluó este token exacto: aplicar el resultado cacheado en vez
+      // de recalcular. Si antes se encontró débil, el hallazgo CONFIRMED se
+      // reconstruye igual que en enrichJwtWithWeakSecretCheck.
+      if (cached.weakSecret) {
+        d.findings.push({ tier: "CONFIRMED", msg: `Secreto HMAC débil CONFIRMADO: "${cached.weakSecret}". El token puede firmarse con cualquier payload usando este secreto -- fórjalo con jwt_tool/jwt.io y cambia los claims de privilegio detectados arriba.` });
+        d.maxTier = "CONFIRMED";
+        d.confirmedVulnerability = true;
+        d.weakSecret = cached.weakSecret;
+      }
+      continue;
+    }
+    await enrichJwtWithWeakSecretCheck(d);
+    pruneJwtBruteforceCache();
+    JWT_BRUTEFORCE_CACHE.set(d.token, { checkedAt: Date.now(), weakSecret: d.weakSecret || null });
+  }
+  return decodedList;
 }
 
 // ---- CORS / CSP ---------------------------------------------------------
@@ -2042,8 +2330,9 @@ function recordSourceMapReferences(data, refs) {
   ensureSourceMapsData(data);
   const now = Date.now();
   for (const ref of refs) {
-    if (!ref || !ref.mapUrl) continue;
-    if (!data.sourceMaps[ref.mapUrl]) {
+    if (!ref || typeof ref.mapUrl !== "string" || ref.mapUrl.length > 600 || !/^https?:\/\//i.test(ref.mapUrl)) continue;
+    if (typeof ref.scriptUrl !== "string" || !/^https?:\/\//i.test(ref.scriptUrl)) ref.scriptUrl = "";
+    if (!Object.prototype.hasOwnProperty.call(data.sourceMaps, ref.mapUrl)) {
       data.sourceMaps[ref.mapUrl] = {
         scriptUrl: ref.scriptUrl,
         mapUrl: ref.mapUrl,
@@ -2071,11 +2360,13 @@ function ensureTechFingerprint(data) {
 }
 
 function recordTechFindings(data, findings) {
-  if (!findings || !findings.length) return;
+  if (!Array.isArray(findings) || !findings.length) return;
   ensureTechFingerprint(data);
   const now = Date.now();
-  for (const f of findings) {
-    const existing = data.techFingerprint[f.name];
+  for (const raw of findings.slice(0, 100)) {
+    const f = sanitizeTechSignal(raw);
+    if (!f) continue; // nombre inválido o peligroso (__proto__, constructor...)
+    const existing = Object.prototype.hasOwnProperty.call(data.techFingerprint, f.name) ? data.techFingerprint[f.name] : null;
     if (existing) {
       existing.lastSeen = now;
       // Confirmado por más de una fuente/señal -> más confianza, con tope
@@ -2101,6 +2392,7 @@ async function upsertEndpoint(domain, url, method) {
     const now = Date.now();
     const inScope = isInScope(realHostname(url) || domain, scope);
     if (!data.endpoints[key]) {
+      makeRoomForEndpoint(data);
       data.endpoints[key] = { url, method, firstSeen: now, lastSeen: now, hits: 1, inScope };
     } else {
       data.endpoints[key].lastSeen = now;
@@ -2126,6 +2418,7 @@ async function upsertEndpoint(domain, url, method) {
         })
         .filter((h) => h.suspicious);
       if (!mergedHits.length) continue; // todo lo visto hasta ahora para este param se ve inocuo (ej. "page" siempre numérico)
+      if (!existing && Object.keys(data.params).length >= MAX_PARAMS_PER_DOMAIN) continue;
       if (!existing) data.params[param] = { hits: mergedHits, sources: [] };
       else data.params[param].hits = mergedHits;
       if (!data.params[param].sources.includes(url) && data.params[param].sources.length < 8) {
@@ -2213,7 +2506,7 @@ ext.webRequest.onSendHeaders.addListener(
     recordAuthState(details.requestId, hasAuth);
 
     withDomainLock(domain, async () => {
-      const jwts = findJwtsInText(authHeader + " " + cookieHeader);
+      const jwts = await enrichNewJwts(findJwtsInText(authHeader + " " + cookieHeader));
 
       if (!jwts.length && !hasAuth) return;
       const data = await getDomainData(domain);
@@ -2234,6 +2527,7 @@ ext.webRequest.onSendHeaders.addListener(
           // corre después y toma la rama de "ya existe" incrementando
           // hits, el conteo final queda en 1, no duplicado).
           const scope = await getScopeConfig();
+          makeRoomForEndpoint(data);
           data.endpoints[epKey] = {
             url: details.url, method: details.method,
             firstSeen: Date.now(), lastSeen: Date.now(), hits: 0,
@@ -2258,7 +2552,7 @@ ext.webRequest.onSendHeaders.addListener(
             }
           } else {
             j.sources = [details.url];
-            data.jwts.push(j);
+            pushCapped(data.jwts, j, MAX_JWTS_PER_DOMAIN);
             byToken.set(j.token, j);
           }
         }
@@ -2330,6 +2624,7 @@ ext.webRequest.onHeadersReceived.addListener(
           // NO haber visto nunca un 429: un 429 real que se pierde por esta
           // carrera generaría un falso positivo del hallazgo.
           const scope = await getScopeConfig();
+          makeRoomForEndpoint(data);
           data.endpoints[epKey] = {
             url: details.url, method: (details.method || "GET").toUpperCase(),
             firstSeen: Date.now(), lastSeen: Date.now(), hits: 0,
@@ -2346,6 +2641,7 @@ ext.webRequest.onHeadersReceived.addListener(
           // silencio si onHeadersReceived llega antes de que
           // upsertEndpoint haya terminado de crear el endpoint.
           const scope = await getScopeConfig();
+          makeRoomForEndpoint(data);
           data.endpoints[epKey] = {
             url: details.url, method: (details.method || "GET").toUpperCase(),
             firstSeen: Date.now(), lastSeen: Date.now(), hits: 0,
@@ -2372,6 +2668,11 @@ ext.webRequest.onHeadersReceived.addListener(
 // Mensajes desde content.js (secretos/JWTs vistos en JS/DOM de la página, y
 // eventos de red del interceptor fetch/XHR)
 ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // Solo los content scripts de ESTA extensión hablan con el background. La URL
+  // de la página la fija el navegador (sender.url = frame que envió); se
+  // ignora cualquier pageUrl que venga dentro del mensaje (la página lo controla).
+  if (!msg || typeof msg !== "object" || sender?.id !== ext.runtime.id || !sender.tab) return;
+  msg.pageUrl = sender.url || sender.tab?.url || "";
   if (msg.type === "shx:findings") {
     // msg.pageUrl es location.href del frame que realmente mandó el mensaje
     // (puede ser un iframe de otro dominio). sender.tab?.url en cambio SIEMPRE
@@ -2383,13 +2684,20 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!domain) return;
     withDomainLock(domain, async () => {
       const data = await getDomainData(domain);
-      if (msg.secrets?.length) {
+      if (Array.isArray(msg.secrets) && msg.secrets.length) {
         const existing = new Set(data.secrets.map((s) => s.match + s.source));
-        for (const s of msg.secrets) if (!existing.has(s.match + s.source)) data.secrets.push(s);
+        for (const raw of msg.secrets.slice(0, 200)) {
+          const s = sanitizeSecretEntry(raw);
+          if (s && !existing.has(s.match + s.source)) {
+            existing.add(s.match + s.source);
+            pushCapped(data.secrets, s, MAX_SECRETS_PER_DOMAIN);
+          }
+        }
       }
-      if (msg.jwtTokens?.length) {
+      if (Array.isArray(msg.jwtTokens) && msg.jwtTokens.length) {
         const byToken = new Map(data.jwts.map((j) => [j.token, j]));
-        for (const token of msg.jwtTokens) {
+        for (const token of msg.jwtTokens.slice(0, 100)) {
+          if (typeof token !== "string" || token.length > 8192 || !JWT_SHAPE_RE.test(token)) continue;
           const existingJwt = byToken.get(token);
           if (existingJwt) {
             existingJwt.sources = existingJwt.sources || [];
@@ -2400,8 +2708,9 @@ ext.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
           const decoded = decodeJwt(token);
           if (decoded) {
+            await enrichJwtWithWeakSecretCheck(decoded);
             decoded.sources = msg.pageUrl ? [msg.pageUrl] : [];
-            data.jwts.push(decoded);
+            pushCapped(data.jwts, decoded, MAX_JWTS_PER_DOMAIN);
             byToken.set(token, decoded);
           }
         }
@@ -2569,32 +2878,51 @@ async function handleTechFingerprintEvent(msg) {
   });
 }
 
+// ¿Ya existe un registro para este dominio (en memoria o en disco)? Se consulta SIN crearlo:
+// getDomainData() fabrica uno vacío si no existe y eso no debe pasar por culpa de un
+// evento que la página dirige a un host ajeno.
+async function domainRecordExists(domain) {
+  if (domainDataCache.has(domain)) return true;
+  const key = domainKey(domain);
+  const stored = await ext.storage.local.get(key);
+  return stored && stored[key] !== undefined;
+}
+
 async function handleNetEvent(msg) {
+  const valid = validateNetEvent(msg);
+  if (!valid) return;
+  const { method, status, responseSize, contentType } = valid;
   const domain = extractDomain(msg.url || "");
   if (!domain) return;
+  if (!sameSiteHosts(hostnameOfUrl(msg.pageUrl), hostnameOfUrl(msg.url)) && !(await domainRecordExists(domain))) return;
   const scope = await getScopeConfig();
 
   await withDomainLock(domain, async () => {
     const data = await getDomainData(domain);
     ensureEntityGraph(data);
 
-    const method = (msg.method || "GET").toUpperCase();
     const epKey = endpointKeyForUrl(msg.url || "", method);
+    // La página puede decir cualquier "url": un evento cuyo host es de OTRO sitio
+    // solo puede enriquecer un endpoint que webRequest (tráfico real) ya registró;
+    // no puede crear endpoints en el registro de otro dominio.
+    const crossSite = !sameSiteHosts(hostnameOfUrl(msg.pageUrl), hostnameOfUrl(msg.url));
+    if (!data.endpoints[epKey] && crossSite) return;
     if (!data.endpoints[epKey]) {
+      makeRoomForEndpoint(data);
       data.endpoints[epKey] = { url: msg.url, method, firstSeen: Date.now(), lastSeen: Date.now(), hits: 0, inScope: isInScope(realHostname(msg.url) || domain, scope) };
     }
     const ep = data.endpoints[epKey];
     ep.lastSeen = Date.now();
-    if (msg.status !== undefined) {
-      ep.status = msg.status;
+    if (status !== undefined) {
+      ep.status = status;
       data.apiVersionCandidates = buildApiVersionCandidates(data);
     }
-    if (msg.contentType) ep.contentType = msg.contentType;
-    if (msg.responseSize != null) ep.responseSize = msg.responseSize;
-    if (msg.pageUrl) ep.sourcePage = msg.pageUrl;
+    if (contentType) ep.contentType = contentType;
+    if (responseSize != null) ep.responseSize = responseSize;
+    if (msg.pageUrl) ep.sourcePage = String(msg.pageUrl).slice(0, 500);
     const jsSource = summarizeStack(msg.stack);
     if (jsSource) ep.jsSource = jsSource;
-    if (msg.responseBody) ep.sampleResponseBody = msg.responseBody.slice(0, 400);
+    if (typeof msg.responseBody === "string") ep.sampleResponseBody = msg.responseBody.slice(0, 400);
 
     if (method !== "GET" && method !== "HEAD") {
       recordRaceSample(domain, {

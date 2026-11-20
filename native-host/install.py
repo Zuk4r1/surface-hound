@@ -57,6 +57,12 @@ def install_chrome(extension_id):
     if not extension_id:
         print("Falta el EXTENSION_ID. Uso: python install.py chrome <EXTENSION_ID>")
         sys.exit(1)
+    # Un ID de extensión de Chrome son exactamente 32 letras a-p. Sin esta validación un
+    # argumento manipulado podría inyectar orígenes extra en allowed_origins.
+    import re as _re
+    if not _re.fullmatch(r"[a-p]{32}", extension_id):
+        print("EXTENSION_ID inválido: deben ser 32 letras entre a y p (cópialo de chrome://extensions).")
+        sys.exit(1)
 
     allowed_origins = [f"chrome-extension://{extension_id}/"]
     system = platform.system()

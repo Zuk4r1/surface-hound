@@ -45,7 +45,7 @@ ALLOWED_ACTIONS = {
     "gau":       ["gau", "--", "{target_host}"],
     "ffuf":      ["ffuf", "-u", "{target}/FUZZ", "-w", "/usr/share/seclists/Discovery/Web-Content/common.txt", "-s"],
     "httpx":     ["httpx", "-u", "{target}", "-silent", "-title", "-tech-detect", "-status-code"],
-    "katana":    ["katana", "-u", "{target}", "-silent", "-depth", "2"],
+    "katana":    ["katana", "-u", "{target}", "-silent", "-depth", "2", "-fs", "fqdn"],  # fqdn: por defecto katana usa rdn y rastrearía TODOS los subdominios del dominio raíz, no solo el del scope
     "dnsx":      ["dnsx", "-d", "{target_host}", "-silent", "-a", "-resp"],
     "subfinder": ["subfinder", "-d", "{target_host}", "-silent"],
 }
@@ -59,6 +59,8 @@ TOOL_TIMEOUTS = {
 DEFAULT_TIMEOUT = 180
 
 MAX_CONCURRENT = 2
+MAX_LINE_CHARS = 8192      # trunca líneas de salida: Chrome corta el host si un mensaje supera 1 MB
+MAX_NATIVE_MESSAGE_BYTES = 1_000_000 - 16 * 1024
 MAX_OUTPUT_LINES = 5000   # corta el proceso si se desborda de output (evita flood/DoS al propio agente)
 MAX_JOBS_HISTORY = 50     # jobs terminados más viejos que esto se podan de memoria
 
@@ -87,6 +89,14 @@ def read_message():
 
 def send_message(obj):
     encoded = json.dumps(obj).encode("utf-8")
+    if len(encoded) > MAX_NATIVE_MESSAGE_BYTES:
+        # Chrome limita host->extensión a 1 MB y cierra la conexión (matando todos los
+        # jobs) si se supera: un objetivo hostil podría provocarlo con una línea enorme.
+        if "line" in obj:
+            obj = {"job_id": obj.get("job_id"), "line": "[línea omitida: superaba el límite de tamaño de mensaje]"}
+        else:
+            obj = {"job_id": obj.get("job_id"), "ok": False, "done": True, "error": "respuesta demasiado grande"}
+        encoded = json.dumps(obj).encode("utf-8")
     with write_lock:
         sys.stdout.buffer.write(struct.pack("<I", len(encoded)))
         sys.stdout.buffer.write(encoded)
@@ -242,7 +252,7 @@ def run_job(job_id):
                         truncated = True
                         proc.kill()
                         break
-                    send_message({"job_id": job_id, "line": line.rstrip("\n")})
+                    send_message({"job_id": job_id, "line": line.rstrip("\n")[:MAX_LINE_CHARS]})
                     with jobs_lock:
                         if job["status"] == "cancelled":
                             break
@@ -271,7 +281,7 @@ def run_job(job_id):
                     if extra_content:
                         send_message({"job_id": job_id, "line": "--- Parámetros encontrados (arjun -oT) ---"})
                         for out_line in extra_content.splitlines():
-                            send_message({"job_id": job_id, "line": out_line})
+                            send_message({"job_id": job_id, "line": out_line[:MAX_LINE_CHARS]})
                 except OSError as e:
                     send_message({"job_id": job_id, "line": f"[no se pudo leer el archivo de salida de arjun: {e}]"})
                 finally:
@@ -309,7 +319,7 @@ def finish_job(job_id, ok, error=None, returncode=None, blocked=False):
     with jobs_lock:
         jobs[job_id]["status"] = "blocked" if blocked else ("done" if ok else "error")
         jobs[job_id]["finishedAt"] = time.time()
-    send_message({"job_id": job_id, "ok": ok, "done": True, "error": error, "returncode": returncode, "blocked": blocked})
+    send_message({"job_id": job_id, "ok": ok, "done": True, "error": (error[:2000] if isinstance(error, str) else error), "returncode": returncode, "blocked": blocked})
     prune_old_jobs()
 
 

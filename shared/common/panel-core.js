@@ -1101,17 +1101,17 @@ function renderEndpoints() {
 
       return `<div class="row ${outOfScope ? "out-of-scope" : ""}">
         <div class="row-head" data-kind="endpoints" data-key="${escapeHtml(e.url + e.method)}" style="cursor:pointer;display:flex;justify-content:space-between">
-          <span class="title mono">${e.method} ${escapeHtml(e.url)}</span>
+          <span class="title mono">${escapeHtml(e.method)} ${escapeHtml(e.url)}</span>
           <span class="hint">${isOpen ? "▲" : "▼"}</span>
         </div>
-        <div class="hint">visto ${e.hits}x · último: ${new Date(e.lastSeen).toLocaleTimeString()}${e.status ? ` · HTTP ${e.status}` : ""}${e.hasAuth ? ` · <span class="badge info">autenticado</span>` : ""}${outOfScope ? ` · <span class="badge critical">fuera de scope</span>` : ""}</div>
+        <div class="hint">visto ${e.hits}x · último: ${new Date(e.lastSeen).toLocaleTimeString()}${e.status ? ` · HTTP ${escapeHtml(String(e.status))}` : ""}${e.hasAuth ? ` · <span class="badge info">autenticado</span>` : ""}${outOfScope ? ` · <span class="badge critical">fuera de scope</span>` : ""}</div>
         ${isOpen ? `
           <div class="detail">
             <div class="detail-block">
               <b>Metadata</b>
               <div class="hint" style="margin-top:4px">
                 ${e.contentType ? `Content-Type: <span class="mono">${escapeHtml(e.contentType)}</span><br>` : ""}
-                ${e.responseSize != null ? `Tamaño de respuesta: ${e.responseSize} bytes<br>` : ""}
+                ${e.responseSize != null ? `Tamaño de respuesta: ${escapeHtml(String(e.responseSize))} bytes<br>` : ""}
                 ${e.sourcePage ? `Página origen: <span class="mono">${escapeHtml(e.sourcePage)}</span><br>` : ""}
                 ${e.jsSource ? `Script origen: <span class="mono">${escapeHtml(e.jsSource)}</span><br>` : ""}
                 Primera vez visto: ${new Date(e.firstSeen).toLocaleString()}
@@ -2480,11 +2480,11 @@ function computeSuggestedChains(data) {
   }
 
   const hasMutation = Object.values(data.graphqlOperations || {}).some((op) => op.operationType === "mutation");
-  const weakJwt = (data.jwts || []).find((j) => j.maxTier === "CANDIDATE");
+  const weakJwt = (data.jwts || []).find((j) => j.maxTier === "CONFIRMED" || j.maxTier === "CANDIDATE");
   if (hasMutation && weakJwt) {
     chains.push({
-      title: "Mutation GraphQL + JWT con hallazgo de nivel CANDIDATE",
-      severity: "medium",
+      title: weakJwt.maxTier === "CONFIRMED" ? "Mutation GraphQL + secreto JWT CONFIRMADO (forja directa)" : "Mutation GraphQL + JWT con hallazgo de nivel CANDIDATE",
+      severity: weakJwt.maxTier === "CONFIRMED" ? "critical" : "medium",
       description: "Se vio al menos una mutation GraphQL y, por separado, un JWT con hallazgos de nivel CANDIDATE (ver pestaña JWT). Si el JWT puede forjarse o manipularse, la mutation podría ejecutarse con un rol distinto al propio — confirmar el JWT primero suele ser el paso más corto para escalar desde acá.",
     });
   }
@@ -2531,12 +2531,35 @@ function computeSuggestedChains(data) {
   }
 
   const rateLimitCandidate = getRateLimitCandidates(data)[0];
-  const weakJwtForBrute = (data.jwts || []).find((j) => j.maxTier === "CANDIDATE");
+  const weakJwtForBrute = (data.jwts || []).find((j) => j.maxTier === "CONFIRMED" || j.maxTier === "CANDIDATE");
   if (rateLimitCandidate && weakJwtForBrute) {
     chains.push({
-      title: "Posible ausencia de rate limiting en endpoint sensible + JWT con hallazgo de nivel CANDIDATE",
-      severity: "high",
+      title: weakJwtForBrute.maxTier === "CONFIRMED" ? "Posible ausencia de rate limiting + secreto JWT CONFIRMADO" : "Posible ausencia de rate limiting en endpoint sensible + JWT con hallazgo de nivel CANDIDATE",
+      severity: weakJwtForBrute.maxTier === "CONFIRMED" ? "critical" : "high",
       description: `"${rateLimitCandidate.url}" acumuló tráfico repetido sin ver nunca un 429, y por separado hay un JWT con hallazgos de nivel CANDIDATE (pestaña JWT). Sin throttling visible, un ataque de fuerza bruta o credential stuffing contra ese endpoint es más viable -- y si el JWT resulta forjable, un token obtenido así podría además manipularse para escalar privilegios en vez de quedar limitado a la cuenta comprometida.`,
+    });
+  }
+
+  // v0.39: regla dedicada -- a diferencia de las dos de arriba (que requieren
+  // GraphQL o un patrón de rate-limit), esta solo exige el secreto CONFIRMADO
+  // y CUALQUIER endpoint autenticado: con el secreto en mano se puede forjar
+  // un token para ese endpoint sin más condiciones.
+  const confirmedWeakJwt = (data.jwts || []).find((j) => j.maxTier === "CONFIRMED");
+  const anyAuthEndpoint = Object.values(data.endpoints || {}).find((e) => e.hasAuth);
+  if (confirmedWeakJwt && anyAuthEndpoint) {
+    chains.push({
+      title: "Secreto JWT CONFIRMADO + endpoint autenticado",
+      severity: "critical",
+      description: `El secreto que firma los JWT de este dominio quedó CONFIRMADO ("${confirmedWeakJwt.weakSecret}", ver pestaña JWT). Con jwt_tool o jwt.io se puede forjar un token con cualquier claim (por ejemplo los de privilegio ya detectados) y usarlo contra "${anyAuthEndpoint.method} ${anyAuthEndpoint.url}" u otro endpoint autenticado. Esto no es una hipótesis: la firma ya se verificó localmente.`,
+    });
+  }
+
+  const batchAbuseOp = Object.values(data.graphqlOperations || {}).find((op) => op.batchAbuseCandidate);
+  if (batchAbuseOp) {
+    chains.push({
+      title: "GraphQL: alias/batching contra un campo sensible",
+      severity: "high",
+      description: `Se vio una operación GraphQL con ${batchAbuseOp.batchAbuseDetail || "múltiples alias o batching"} contra "${batchAbuseOp.endpoint}". Confirmar enviando la misma request repetida veces manualmente (sin alias) para comparar si el rate limit cuenta igual, o si el batching lo evade.`,
     });
   }
 
@@ -3304,11 +3327,13 @@ function renderGraphQL() {
             <b>${escapeHtml(graphqlOpDisplayName(op))}</b>
             ${isMutation ? `<span class="badge high" title="Autorización a nivel de operación -- rara vez se prueba a mano">BFLA candidate</span>` : ""}
             ${op.introspectionRequested ? `<span class="badge med">introspection solicitada</span>` : ""}
+            ${op.batchAbuseCandidate ? `<span class="badge high" title="${escapeHtml(op.batchAbuseDetail || "")}">posible abuso de alias/batching</span>` : ""}
           </span>
           <span class="hint">${isOpen ? "▲" : "▼"}</span>
         </div>
         <div class="hint mono">${escapeHtml(op.method)} ${escapeHtml(op.endpoint)}</div>
-        <div class="hint">visto ${op.hits}x · último: ${new Date(op.lastSeen).toLocaleTimeString()}</div>
+        <div class="hint">visto ${op.hits}x · último: ${new Date(op.lastSeen).toLocaleTimeString()}${op.maxAliasCount ? ` · máx. ${op.maxAliasCount} alias en una request` : ""}${op.maxBatchSize > 1 ? ` · máx. ${op.maxBatchSize} operaciones en un batch` : ""}</div>
+        ${op.batchAbuseCandidate ? `<div class="hint" style="color:var(--warn,#ffb74d)">${escapeHtml(op.batchAbuseDetail || "")}</div>` : ""}
         ${isMutation && isOpen ? `
           <div class="detail">
             <pre class="mono" data-scroll-key="gql-spec-${escapeHtml(key)}" style="background:var(--bg);padding:8px;border-radius:4px;overflow-x:auto">${escapeHtml(buildBflaSpec(op))}</pre>

@@ -170,6 +170,50 @@
       reason: "Cabecera Authorization con token literal en código cliente." }
   );
 
+
+  // ---- v0.39: más patrones de alto valor (formatos fijos, poca ambigüedad) ----
+  SECRET_PATTERNS.push(
+    { name: "Supabase Service Role Key", re: /eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}/g, confidence: 72, severity: "critical", note: "Es un JWT -- confirmar que el payload tenga \"role\":\"service_role\" (la pública es \"anon\") antes de reportar.",
+      reason: "JWT con header HS256 típico de las claves de proyecto de Supabase.",
+      nextStep: "Decodificar el payload: si role=service_role, tiene acceso total a la base saltándose Row Level Security." },
+    { name: "Clerk Secret Key", re: /sk_(?:live|test)_[A-Za-z0-9]{40,}/g, confidence: 94, severity: "critical",
+      reason: "Prefijo sk_live_/sk_test_ + 40+ alfanuméricos (formato de secret key de Clerk)." },
+    { name: "Resend API Key", re: /re_[A-Za-z0-9]{8}_[A-Za-z0-9]{24,}/g, confidence: 93, severity: "high",
+      reason: "Formato re_<8>_<24+> de las API keys de Resend." },
+    { name: "Algolia Admin API Key", re: /(?:algolia[_-]?(?:admin[_-]?)?(?:api[_-]?)?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 68, severity: "high", note: "32 hex junto a la palabra algolia/admin/key -- confirmar que no sea la Search-Only Key (esa es pública por diseño).",
+      reason: "Variable con nombre algolia/admin/key y valor de 32 hex." },
+    { name: "PlanetScale Password/Token", re: /pscale_(?:tkn|pw)_[A-Za-z0-9=_.-]{32,}/g, confidence: 95, severity: "critical",
+      reason: "Prefijo pscale_tkn_/pscale_pw_ (formato de credenciales de base de datos de PlanetScale)." },
+    { name: "GitHub Fine-grained PAT", re: /github_pat_[A-Za-z0-9_]{70,}/g, confidence: 96, severity: "critical",
+      reason: "Prefijo github_pat_ (formato de Personal Access Token de grano fino de GitHub)." },
+    { name: "Stripe Restricted Key", re: /rk_(?:live|test)_[A-Za-z0-9]{24,}/g, confidence: 92, severity: "high",
+      reason: "Prefijo rk_live_/rk_test_ (clave restringida de Stripe: permisos limitados pero igual explotable)." },
+    { name: "Vercel Token", re: /(?:vercel[_-]?(?:api[_-]?)?token)["'\s:=]+["']([A-Za-z0-9]{24})["']/gi, confidence: 65, severity: "high", note: "24 alfanuméricos junto a la palabra vercel/token -- confirmar el contexto.",
+      reason: "Variable con nombre vercel/token y valor de 24 caracteres." },
+    { name: "Linear API Key", re: /lin_api_[A-Za-z0-9]{40,}/g, confidence: 94, severity: "high",
+      reason: "Prefijo lin_api_ (formato de API key de Linear)." },
+    { name: "Notion Integration Token", re: /secret_[A-Za-z0-9]{43}/g, confidence: 80, severity: "high", note: "Formato secret_<43>; confirmar junto al contexto (integración de Notion) para evitar falsos positivos.",
+      reason: "Prefijo secret_ + 43 caracteres (formato de token de integración de Notion)." },
+    { name: "RapidAPI Key", re: /(?:x-rapidapi-key|rapidapi[_-]?key)["'\s:=]+["']([A-Za-z0-9]{50})["']/gi, confidence: 70, severity: "medium",
+      reason: "Variable x-rapidapi-key/rapidapi_key con valor de 50 caracteres." },
+    { name: "Twilio Auth Token", re: /\bAC[0-9a-f]{32}\b[\s\S]{0,120}?\b[0-9a-f]{32}\b/g, confidence: 55, severity: "high", note: "Primer hex=Account SID (AC...), segundo=posible Auth Token; alto riesgo de falso positivo si no están realmente emparejados -- revisar el contexto.",
+      reason: "Account SID de Twilio (AC + 32 hex) seguido de otro bloque de 32 hex cerca (posible Auth Token)." },
+    { name: "HubSpot API Key", re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b(?=[\s\S]{0,40}hubspot)/gi, confidence: 60, severity: "high", note: "UUID cerca de la palabra hubspot -- confirmar el contexto.",
+      reason: "UUID junto a la palabra hubspot (formato clásico de API key de HubSpot)." },
+    { name: "Datadog API Key", re: /(?:dd[_-]?api[_-]?key|datadog[_-]?api[_-]?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 75, severity: "high",
+      reason: "Variable dd_api_key/datadog_api_key con valor de 32 hex." },
+    { name: "PyPI Upload Token", re: /pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}/g, confidence: 97, severity: "critical",
+      reason: "Prefijo fijo pypi-AgEIcHlwaS5vcmc (token de subida de paquetes a PyPI, base64 de 'pypi.org')." },
+    { name: "Okta API Token", re: /(?:okta[_-]?(?:api[_-]?)?token)["'\s:=]+["']00[A-Za-z0-9_-]{40}["']/gi, confidence: 88, severity: "critical",
+      reason: "Prefijo 00 + 40 caracteres junto a la palabra okta/token (formato de API token de Okta)." },
+    { name: "Circle CI Token", re: /(?:circleci|circle[_-]?ci)[_-]?token["'\s:=]+["']([A-Za-z0-9]{40})["']/gi, confidence: 70, severity: "high",
+      reason: "Variable circleci_token/circle_ci_token con valor de 40 caracteres." },
+    { name: "Postman API Key", re: /PMAK-[a-f0-9]{24}-[a-f0-9]{34}/g, confidence: 96, severity: "high",
+      reason: "Prefijo PMAK- (formato fijo de API key de Postman: acceso a colecciones y entornos, a veces con secretos)." },
+    { name: "Terraform Cloud Token", re: /[A-Za-z0-9]{14}\.atlasv1\.[A-Za-z0-9=_-]{60,}/g, confidence: 94, severity: "critical",
+      reason: "Formato <14>.atlasv1.<60+> (token de Terraform Cloud: puede dar acceso al state, que suele contener secretos de infraestructura)." }
+  );
+
   const JWT_RE = /eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]*/g;
 
   // Detección de source maps referenciados: por convención, el comentario
@@ -729,13 +773,31 @@
     // vez de aceptar datos sin poder verificarlos.
   }
 
+  // v0.38.2: el mensaje viene de la PÁGINA (el token del DOM lo puede leer cualquier
+  // script de ella), así que no se reenvía tal cual. Antes `{ type, ...data }` dejaba
+  // que la página pisara `type` (llegando a otras ramas del background) y `pageUrl`
+  // (escribiendo en el registro de otro dominio). Ahora: `type` fijo y SOLO los campos
+  // conocidos del protocolo; el background además valida y atribuye por sender.url.
+  const NET_EVENT_FIELDS = ["source", "url", "method", "status", "contentType", "responseSize", "requestBody", "responseBody", "stack", "error", "capturedAt", "techSignals", "postMessage", "websockets", "wsSamples"];
+  const NET_EVENT_SOURCES = new Set(["fetch", "xhr", "techfingerprint", "jsintel"]);
+  function sanitizeNetEvent(data) {
+    const out = { type: "shx:netevent" };
+    for (const k of NET_EVENT_FIELDS) {
+      const v = data[k];
+      if (v === undefined) continue;
+      out[k] = typeof v === "string" ? v.slice(0, 300000) : v;
+    }
+    if (!NET_EVENT_SOURCES.has(out.source)) out.source = "fetch";
+    return out;
+  }
+
   window.addEventListener("message", (event) => {
     try {
       if (event.source !== window) return;
       const data = event.data;
       if (!data || !data.__surfaceHoundNetEvent) return;
       if (pageToken === null || data.token !== pageToken) return;
-      safeSendMessage({ type: "shx:netevent", ...data });
+      safeSendMessage(sanitizeNetEvent(data));
     } catch (err) {
       if (!isContextInvalidatedError(err)) throw err;
     }
