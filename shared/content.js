@@ -64,7 +64,7 @@
     { name: "AWS Access Key ID", re: /AKIA[0-9A-Z]{16}/g, confidence: 96, severity: "critical",
       reason: "Prefijo AKIA + exactamente 16 caracteres alfanuméricos (formato fijo de AWS, no heurístico).",
       nextStep: "Probar con `aws sts get-caller-identity` usando esta clave -- hazlo desde tu propia terminal, fuera de la extensión, y solo si el programa lo permite." },
-    { name: "AWS Secret Key (heurístico)", re: /(?:aws_secret|secret_key)["'\s:=]+[A-Za-z0-9\/+=]{40}/gi, confidence: 60, severity: "high", note: "Patrón heurístico: confirmar que el valor es realmente una clave y no un hash/placeholder.",
+    { name: "AWS Secret Key (heurístico)", heuristic: true, re: /(?:aws_secret|secret_key)["'\s:=]+[A-Za-z0-9\/+=]{40}/gi, confidence: 60, severity: "high", note: "Patrón heurístico: confirmar que el valor es realmente una clave y no un hash/placeholder.",
       reason: "Nombre de variable (aws_secret/secret_key) + valor de 40 caracteres compatible con base64 -- no confirma que sea una clave real.",
       nextStep: "Combinala con un AWS Access Key ID visto cerca (mismo request/respuesta) y probá `aws sts get-caller-identity` fuera de la extensión." },
     { name: "GitHub Token", re: /gh[pousr]_[A-Za-z0-9]{36,}/g, confidence: 95, severity: "critical",
@@ -113,10 +113,10 @@
     { name: "SendGrid API Key", re: /SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}/g, confidence: 96, severity: "critical",
       reason: "Formato SG.<22>.<43> exacto de SendGrid.",
       nextStep: "Validar con `curl -H \"Authorization: Bearer <valor>\" https://api.sendgrid.com/v3/scopes` -- solo lista permisos, no envía correo." },
-    { name: "Twilio API Key SID", re: /\bSK[0-9a-f]{32}\b/g, confidence: 65, severity: "medium", note: "SK + 32 hex puede coincidir con otros IDs; confirmá junto a un Account SID (AC...) y un secret cercano.",
+    { name: "Twilio API Key SID", heuristic: true, re: /\bSK[0-9a-f]{32}\b/g, confidence: 65, severity: "medium", note: "SK + 32 hex puede coincidir con otros IDs; confirmá junto a un Account SID (AC...) y un secret cercano.",
       reason: "Prefijo SK + 32 caracteres hex (formato de API Key SID de Twilio).",
       nextStep: "Buscá el Account SID (AC + 32 hex) y el secret en el mismo archivo antes de reportar." },
-    { name: "Mailgun API Key", re: /\bkey-[0-9a-f]{32}\b/g, confidence: 70, severity: "high", note: "Formato key-<32 hex> -- confirmar contexto (variable mailgun/api).",
+    { name: "Mailgun API Key", heuristic: true, re: /\bkey-[0-9a-f]{32}\b/g, confidence: 70, severity: "high", note: "Formato key-<32 hex> -- confirmar contexto (variable mailgun/api).",
       reason: "Prefijo key- + 32 hex (formato histórico de Mailgun)." },
     { name: "Slack Webhook URL", re: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]{8,}\/B[A-Z0-9]{8,}\/[A-Za-z0-9]{24}/g, confidence: 97, severity: "high",
       reason: "URL completa de Incoming Webhook de Slack (permite publicar mensajes en el canal).",
@@ -163,10 +163,10 @@
       nextStep: "Probar lectura anónima: `curl '<url>/.json?shallow=true'` -- 200 con datos = reglas abiertas (hallazgo real)." },
     { name: "Cloudinary URL con credenciales", re: /cloudinary:\/\/\d+:[A-Za-z0-9_-]+@[a-z0-9-]+/g, confidence: 95, severity: "critical",
       reason: "Formato cloudinary://api_key:api_secret@cloud." },
-    { name: "JWT secret hardcodeado", re: /(?:jwt[_-]?secret|jwtSecret|signing[_-]?key)["'\s:=]+["'][^"'\s]{8,}["']/gi, confidence: 70, severity: "high", note: "Confirmar que no sea un placeholder.",
+    { name: "JWT secret hardcodeado", heuristic: true, re: /(?:jwt[_-]?secret|jwtSecret|signing[_-]?key)["'\s:=]+["'][^"'\s]{8,}["']/gi, confidence: 70, severity: "high", note: "Confirmar que no sea un placeholder.",
       reason: "Variable de secreto JWT con valor literal -- permitiría forjar tokens si es el real.",
       nextStep: "Intentá verificar la firma de un JWT observado con este valor (offline, jwt_tool/hashcat)." },
-    { name: "Bearer token hardcodeado", re: /["']Bearer\s+[A-Za-z0-9._\-]{20,}["']/g, confidence: 62, severity: "medium", note: "Puede ser un token de ejemplo o de sesión del propio usuario.",
+    { name: "Bearer token hardcodeado", heuristic: true, re: /["']Bearer\s+[A-Za-z0-9._\-]{20,}["']/g, confidence: 62, severity: "medium", note: "Puede ser un token de ejemplo o de sesión del propio usuario.",
       reason: "Cabecera Authorization con token literal en código cliente." }
   );
 
@@ -180,7 +180,7 @@
       reason: "Prefijo sk_live_/sk_test_ + 40+ alfanuméricos (formato de secret key de Clerk)." },
     { name: "Resend API Key", re: /re_[A-Za-z0-9]{8}_[A-Za-z0-9]{24,}/g, confidence: 93, severity: "high",
       reason: "Formato re_<8>_<24+> de las API keys de Resend." },
-    { name: "Algolia Admin API Key", re: /(?:algolia[_-]?(?:admin[_-]?)?(?:api[_-]?)?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 68, severity: "high", note: "32 hex junto a la palabra algolia/admin/key -- confirmar que no sea la Search-Only Key (esa es pública por diseño).",
+    { name: "Algolia Admin API Key", heuristic: true, re: /(?:algolia[_-]?(?:admin[_-]?)?(?:api[_-]?)?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 68, severity: "high", note: "32 hex junto a la palabra algolia/admin/key -- confirmar que no sea la Search-Only Key (esa es pública por diseño).",
       reason: "Variable con nombre algolia/admin/key y valor de 32 hex." },
     { name: "PlanetScale Password/Token", re: /pscale_(?:tkn|pw)_[A-Za-z0-9=_.-]{32,}/g, confidence: 95, severity: "critical",
       reason: "Prefijo pscale_tkn_/pscale_pw_ (formato de credenciales de base de datos de PlanetScale)." },
@@ -188,25 +188,25 @@
       reason: "Prefijo github_pat_ (formato de Personal Access Token de grano fino de GitHub)." },
     { name: "Stripe Restricted Key", re: /rk_(?:live|test)_[A-Za-z0-9]{24,}/g, confidence: 92, severity: "high",
       reason: "Prefijo rk_live_/rk_test_ (clave restringida de Stripe: permisos limitados pero igual explotable)." },
-    { name: "Vercel Token", re: /(?:vercel[_-]?(?:api[_-]?)?token)["'\s:=]+["']([A-Za-z0-9]{24})["']/gi, confidence: 65, severity: "high", note: "24 alfanuméricos junto a la palabra vercel/token -- confirmar el contexto.",
+    { name: "Vercel Token", heuristic: true, re: /(?:vercel[_-]?(?:api[_-]?)?token)["'\s:=]+["']([A-Za-z0-9]{24})["']/gi, confidence: 65, severity: "high", note: "24 alfanuméricos junto a la palabra vercel/token -- confirmar el contexto.",
       reason: "Variable con nombre vercel/token y valor de 24 caracteres." },
     { name: "Linear API Key", re: /lin_api_[A-Za-z0-9]{40,}/g, confidence: 94, severity: "high",
       reason: "Prefijo lin_api_ (formato de API key de Linear)." },
     { name: "Notion Integration Token", re: /secret_[A-Za-z0-9]{43}/g, confidence: 80, severity: "high", note: "Formato secret_<43>; confirmar junto al contexto (integración de Notion) para evitar falsos positivos.",
       reason: "Prefijo secret_ + 43 caracteres (formato de token de integración de Notion)." },
-    { name: "RapidAPI Key", re: /(?:x-rapidapi-key|rapidapi[_-]?key)["'\s:=]+["']([A-Za-z0-9]{50})["']/gi, confidence: 70, severity: "medium",
+    { name: "RapidAPI Key", heuristic: true, re: /(?:x-rapidapi-key|rapidapi[_-]?key)["'\s:=]+["']([A-Za-z0-9]{50})["']/gi, confidence: 70, severity: "medium",
       reason: "Variable x-rapidapi-key/rapidapi_key con valor de 50 caracteres." },
     { name: "Twilio Auth Token", re: /\bAC[0-9a-f]{32}\b[\s\S]{0,120}?\b[0-9a-f]{32}\b/g, confidence: 55, severity: "high", note: "Primer hex=Account SID (AC...), segundo=posible Auth Token; alto riesgo de falso positivo si no están realmente emparejados -- revisar el contexto.",
       reason: "Account SID de Twilio (AC + 32 hex) seguido de otro bloque de 32 hex cerca (posible Auth Token)." },
-    { name: "HubSpot API Key", re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b(?=[\s\S]{0,40}hubspot)/gi, confidence: 60, severity: "high", note: "UUID cerca de la palabra hubspot -- confirmar el contexto.",
+    { name: "HubSpot API Key", heuristic: true, re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b(?=[\s\S]{0,40}hubspot)/gi, confidence: 60, severity: "high", note: "UUID cerca de la palabra hubspot -- confirmar el contexto.",
       reason: "UUID junto a la palabra hubspot (formato clásico de API key de HubSpot)." },
-    { name: "Datadog API Key", re: /(?:dd[_-]?api[_-]?key|datadog[_-]?api[_-]?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 75, severity: "high",
+    { name: "Datadog API Key", heuristic: true, re: /(?:dd[_-]?api[_-]?key|datadog[_-]?api[_-]?key)["'\s:=]+["']([a-f0-9]{32})["']/gi, confidence: 75, severity: "high",
       reason: "Variable dd_api_key/datadog_api_key con valor de 32 hex." },
     { name: "PyPI Upload Token", re: /pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}/g, confidence: 97, severity: "critical",
       reason: "Prefijo fijo pypi-AgEIcHlwaS5vcmc (token de subida de paquetes a PyPI, base64 de 'pypi.org')." },
     { name: "Okta API Token", re: /(?:okta[_-]?(?:api[_-]?)?token)["'\s:=]+["']00[A-Za-z0-9_-]{40}["']/gi, confidence: 88, severity: "critical",
       reason: "Prefijo 00 + 40 caracteres junto a la palabra okta/token (formato de API token de Okta)." },
-    { name: "Circle CI Token", re: /(?:circleci|circle[_-]?ci)[_-]?token["'\s:=]+["']([A-Za-z0-9]{40})["']/gi, confidence: 70, severity: "high",
+    { name: "Circle CI Token", heuristic: true, re: /(?:circleci|circle[_-]?ci)[_-]?token["'\s:=]+["']([A-Za-z0-9]{40})["']/gi, confidence: 70, severity: "high",
       reason: "Variable circleci_token/circle_ci_token con valor de 40 caracteres." },
     { name: "Postman API Key", re: /PMAK-[a-f0-9]{24}-[a-f0-9]{34}/g, confidence: 96, severity: "high",
       reason: "Prefijo PMAK- (formato fijo de API key de Postman: acceso a colecciones y entornos, a veces con secretos)." },
@@ -303,13 +303,24 @@
       for (const m of new Set(matches)) {
         if (KNOWN_BENIGN_SECRETS.has(m)) continue;
         if (p.skipIf && p.skipIf.test(m)) continue;
-        // El patrón genérico es el único con alto riesgo de placeholders/valores
-        // de relleno (ej. "xxxxxxxxxxxxxxxx" o "YOUR_API_KEY_HERE"); se filtra
-        // por entropía Y por marcador textual conocido.
+        // Los patrones heurísticos (nombre de variable + valor, SIN prefijo
+        // criptográfico fijo) son los que tienen alto riesgo de placeholders/
+        // valores de relleno (ej. "xxxxxxxxxxxxxxxx" o "YOUR_API_KEY_HERE");
+        // se filtran por entropía Y por marcador textual conocido.
+        //
+        // Antes: el gate era "p.confidence <= 55", usando la confianza como
+        // proxy de "es heurístico". Eso rompía el filtro para cualquier
+        // patrón heurístico con confidence > 55 (AWS Secret Key heurístico=60,
+        // Mailgun=70, Vercel=65, Datadog=75, etc.) -- la propia nota de esos
+        // patrones pedía "confirmar que no sea un placeholder", pero el
+        // código nunca ejecutaba esa validación porque su confidence estaba
+        // por encima del umbral. Ahora el flag es explícito por patrón
+        // (heuristic: true), no un número que puede desincronizarse al
+        // ajustar confidence en el futuro.
         const valueMatch = m.match(/["']([A-Za-z0-9_\-]{20,})["']$/);
         const value = valueMatch ? valueMatch[1] : m;
         const entropy = shannonEntropy(value);
-        if (p.confidence <= 55) {
+        if (p.heuristic || p.confidence <= 55) {
           if (entropy < 3.0) continue;
           if (PLACEHOLDER_MARKER_RE.test(value)) continue;
         }

@@ -1971,11 +1971,26 @@ const SOURCEMAP_SECRET_PATTERNS = [
   { name: "GitHub Token", re: /gh[pousr]_[A-Za-z0-9]{36,}/g },
 ];
 
+// Mismos valores que KNOWN_BENIGN_SECRETS en content.js. No se puede
+// importar desde ahí: content.js corre como content script (contexto de
+// la página) y este archivo corre en el panel/popup -- son scopes
+// separados sin módulo compartido, así que se duplica acá a propósito.
+// Sin esto, "Verificar exposición" reportaba como hallazgo real el
+// Access Key ID de ejemplo de la documentación oficial de AWS
+// (AKIAIOSFODNN7EXAMPLE, calza letra por letra con AKIA[0-9A-Z]{16})
+// cuando aparecía en el sourcesContent de un source map expuesto --
+// el escaneo acá no tenía NINGUNA validación antes de este fix, a
+// diferencia de scanText() en content.js.
+const SOURCEMAP_KNOWN_BENIGN_SECRETS = new Set([
+  "sk_test_4eC39HqLyjWDarjtT1zdp7dc", // clave de ejemplo de la documentación oficial de Stripe
+  "AKIAIOSFODNN7EXAMPLE", // access key ID de ejemplo de la documentación oficial de AWS
+]);
+
 function scanSourceMapContentForSecrets(text) {
   const found = [];
   for (const p of SOURCEMAP_SECRET_PATTERNS) {
-    const matches = text.match(p.re);
-    if (matches?.length) found.push({ name: p.name, count: new Set(matches).size });
+    const matches = (text.match(p.re) || []).filter((m) => !SOURCEMAP_KNOWN_BENIGN_SECRETS.has(m));
+    if (matches.length) found.push({ name: p.name, count: new Set(matches).size });
   }
   return found;
 }
