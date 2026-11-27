@@ -1771,7 +1771,13 @@ function renderApiVersionProbeResult(groupKey) {
       : result.status === 404 || result.status === 410
         ? '<span class="badge info">no existe</span>'
         : '<span class="badge medium">respondió</span>';
-    return `<div class="hint mono">${escapeHtml(result.version)}: HTTP ${result.status} ${badge} · <a href="${escapeHtml(result.url)}" target="_blank" rel="noopener">${escapeHtml(result.url)}</a></div>`;
+    // Solo permiten enlaces http(s); evita que una URL manipulada genere
+    // un enlace javascript: dentro del contexto privilegiado de la extension.
+    const safeUrl = /^https?:\/\//i.test(result.url);
+    const link = safeUrl
+      ? `<a href="${escapeHtml(result.url)}" target="_blank" rel="noopener">${escapeHtml(result.url)}</a>`
+      : `<span class="mono">${escapeHtml(result.url)}</span>`;
+    return `<div class="hint mono">${escapeHtml(result.version)}: HTTP ${result.status} ${badge} · ${link}</div>`;
   }).join("");
 }
 
